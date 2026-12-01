@@ -23,12 +23,18 @@ HOW IT THINKS (each turn)
 import heapq
 import itertools
 import os
+import sys
+import threading
 import time
 from collections import deque
 
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
+
+# Let Python switch threads every 1 ms (default 5 ms), so the safety-net
+# thread gets to answer promptly even while a search is busy.
+sys.setswitchinterval(0.001)
 
 DIRECTIONS = {
     "up": (0, 1),
@@ -46,6 +52,9 @@ HUNGRY_HEALTH = 30       # below this health, food comes first
 LATENCY_BUFFER_MS = 150  # time kept back for the network
 # Max thinking time per move. Lower it on a weak host, e.g. THINK_MS=150.
 THINK_MS = int(os.environ.get("THINK_MS", 300))
+EARLY_STOP = os.environ.get("EARLY_STOP", "1") == "1"
+EARLY_STOP_FACTOR = 0.6  # <1 = optimistic guess, so we rarely skip a depth
+MAX_GROWTH = 6.0
 MAX_DEPTH = 30           # hard cap on search depth
 SEARCH_RADIUS = 7        # enemies further than this are treated as still
 
@@ -111,16 +120,45 @@ def end():
 def move():
     started = time.perf_counter()        # start the clock before parsing JSON
     game = request.get_json()
-    chosen = choose_move(game, started)
-    i = last_search_info
+    timeout_ms = game.get("game", {}).get("timeout", 500)
+
+    # Safety net: search in a background thread and ALWAYS answer by the hard
+    # deadline with the best move from the deepest finished search, even if
+    # one calculation runs long or the server stalls for a moment.
+    progress, done = {}, threading.Event()
+
+    def search():
+        try:
+            progress["final"] = choose_move(game, started, progress)
+        except Exception as e:                   # never crash a turn
+            print(f"search error: {e!r}", flush=True)
+        finally:
+            done.set()
+
+    threading.Thread(target=search, daemon=True).start()
+    hard_deadline = started + (timeout_ms - LATENCY_BUFFER_MS) / 1000
+    done.wait(max(0.0, hard_deadline - time.perf_counter()))
+    chosen = progress.get("final") or progress.get("move") or safe_fallback(game)
+    cut = "final" not in progress
+
     response = jsonify({"move": chosen})
     took_ms = (time.perf_counter() - started) * 1000
-    timeout_ms = game.get("game", {}).get("timeout", 500)
-    adapt_budget(took_ms, timeout_ms - LATENCY_BUFFER_MS)
-    print(f"Turn {game['turn']}: {chosen}  mode={i['mode']} depth={i['depth']} "
-          f"took={took_ms:.0f}ms next_budget={think_budget_ms(timeout_ms):.0f}ms",
-          flush=True)
+    adapt_budget(took_ms, timeout_ms - LATENCY_BUFFER_MS - 30)
+    i = progress.get("info", {})
+    print(f"Turn {game['turn']}: {chosen}  mode={i.get('mode')} depth={i.get('depth')} "
+          f"took={took_ms:.0f}ms{' (safety net)' if cut else ''} "
+          f"next_budget={think_budget_ms(timeout_ms):.0f}ms", flush=True)
     return response
+
+
+def safe_fallback(game):
+    """Last resort if the search hasn't produced anything yet: any legal move."""
+    try:
+        state = State.from_game(game)
+        moves = legal_moves(state, state.snakes[game["you"]["id"]])
+        return moves[0] if moves else "up"
+    except Exception:
+        return "up"
 
 
 # ---------------- Game state + rules simulation ----------------
@@ -401,12 +439,26 @@ class Searcher:
         return worst
 
 
+def predict_next_depth_ms(depth_ms):
+    """Guess how long the next depth will take from how fast the last ones grew.
+    Errs on the low side: a wrong low guess only wastes time (like before),
+    while a wrong high guess would skip a depth that could have finished."""
+    if not EARLY_STOP or len(depth_ms) < 3 or depth_ms[-1] < 1:
+        return 0                                    # too little data: keep searching
+    # use the smaller of the last two growth rates (the optimistic one)
+    growth = min(depth_ms[-1] / max(depth_ms[-2], 0.01),
+                 depth_ms[-2] / max(depth_ms[-3], 0.01))
+    return depth_ms[-1] * max(1.0, min(growth, MAX_GROWTH)) * EARLY_STOP_FACTOR
+
+
 def think_budget_ms(timeout_ms):
     """How long the search may think this move."""
     return max(20, min(THINK_MS, timeout_ms - LATENCY_BUFFER_MS) * budget_scale)
 
 
-def choose_move(game, started=None):
+def choose_move(game, started=None, progress=None):
+    """Pick a move. `progress` (a dict) gets the best move after every finished
+    depth, so the web handler can answer on time even if the search runs long."""
     started = started or time.perf_counter()
     timeout_ms = game.get("game", {}).get("timeout", 500)
     budget_ms = think_budget_ms(timeout_ms)
@@ -425,8 +477,13 @@ def choose_move(game, started=None):
         state, (me.head[0] + DIRECTIONS[m][0], me.head[1] + DIRECTIONS[m][1]),
         blocked, limit=me.length * 3))
     best_move, best_score, depth_done = moves[0], None, 0
+    if progress is not None:
+        progress["move"] = best_move
+    depth_ms = []                                   # time each finished depth took
+    stopped_early = False
 
     for depth in range(1, MAX_DEPTH + 1):
+        depth_start = time.perf_counter()
         try:
             order = [best_move] + [m for m in moves if m != best_move]
             scores, alpha = {}, -float("inf")
@@ -437,14 +494,26 @@ def choose_move(game, started=None):
             break                                   # keep the last finished depth
         best_move = max(scores, key=scores.get)     # ties -> earlier in `order`
         best_score, depth_done = scores[best_move], depth
+        if progress is not None:
+            progress["move"] = best_move
+        now = time.perf_counter()
+        depth_ms.append((now - depth_start) * 1000)
         if best_score >= WIN - 1000 or max(scores.values()) <= LOSS + 1_000_000:
             break                                   # result is already certain
+        # A depth that runs out of time is thrown away, so don't start one
+        # that clearly can't finish: answer now with the same move instead.
+        if (now - started) * 1000 + predict_next_depth_ms(depth_ms) > budget_ms:
+            stopped_early = True
+            break
 
     last_search_info.clear()
     last_search_info.update(mode=plan.mode, depth=depth_done, score=best_score,
-                            budget_ms=budget_ms,
+                            budget_ms=budget_ms, depth_ms=depth_ms,
+                            stopped_early=stopped_early,
                             nodes=searcher.nodes,
                             time_ms=(time.perf_counter() - started) * 1000)
+    if progress is not None:
+        progress["info"] = dict(last_search_info)
     return best_move
 
 
