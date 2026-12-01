@@ -92,8 +92,9 @@ def end():
 
 @app.post("/move")
 def move():
+    started = time.perf_counter()        # start the clock before parsing JSON
     game = request.get_json()
-    chosen = choose_move(game)
+    chosen = choose_move(game, started)
     i = last_search_info
     print(f"Turn {game['turn']}: {chosen}  mode={i['mode']} depth={i['depth']} "
           f"time={i['time_ms']:.0f}ms")
@@ -366,6 +367,8 @@ class Searcher:
 
         worst = float("inf")
         for combo in itertools.product(*options):
+            if time.perf_counter() > self.deadline:
+                raise OutOfTime
             moves = {self.me_id: my_move}
             moves.update({o.id: m for o, m in zip(active, combo)})
             value = self.max_node(step(state, moves), depth - 1, alpha, beta, ply + 1)
@@ -376,8 +379,8 @@ class Searcher:
         return worst
 
 
-def choose_move(game):
-    started = time.perf_counter()
+def choose_move(game, started=None):
+    started = started or time.perf_counter()
     timeout_ms = game.get("game", {}).get("timeout", 500)
     deadline = started + max(0.05, (timeout_ms - LATENCY_BUFFER_MS) / 1000)
 
