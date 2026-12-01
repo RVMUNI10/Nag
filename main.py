@@ -44,6 +44,8 @@ ATTACK_MARGIN = 2        # only attack snakes at least this much shorter
 HUNGRY_HEALTH = 30       # below this health, food comes first
 
 LATENCY_BUFFER_MS = 150  # time kept back for the network
+# Max thinking time per move. Lower it on a weak host, e.g. THINK_MS=150.
+THINK_MS = int(os.environ.get("THINK_MS", 300))
 MAX_DEPTH = 30           # hard cap on search depth
 SEARCH_RADIUS = 7        # enemies further than this are treated as still
 
@@ -63,6 +65,21 @@ LOSS = -WIN
 # ====================================================================
 
 last_search_info = {}    # filled every turn, handy for logs and tests
+
+# Self-tuning: on a slow or throttled server (like Render's free plan) the
+# search can't stop on time, because the server is paused mid-move. So we
+# measure how long each move really took and shrink the thinking time when
+# moves run late, then grow it back slowly once they're on time again.
+budget_scale = 1.0
+MIN_SCALE = 0.05
+
+
+def adapt_budget(took_ms, allowed_ms):
+    global budget_scale
+    if took_ms > allowed_ms:
+        budget_scale = max(MIN_SCALE, budget_scale * min(0.7, allowed_ms / took_ms))
+    else:
+        budget_scale = min(1.0, budget_scale * 1.1)
 
 
 # ---------------- Web server: what the game engine calls ----------------
@@ -96,9 +113,14 @@ def move():
     game = request.get_json()
     chosen = choose_move(game, started)
     i = last_search_info
+    response = jsonify({"move": chosen})
+    took_ms = (time.perf_counter() - started) * 1000
+    timeout_ms = game.get("game", {}).get("timeout", 500)
+    adapt_budget(took_ms, timeout_ms - LATENCY_BUFFER_MS)
     print(f"Turn {game['turn']}: {chosen}  mode={i['mode']} depth={i['depth']} "
-          f"time={i['time_ms']:.0f}ms")
-    return jsonify({"move": chosen})
+          f"took={took_ms:.0f}ms next_budget={think_budget_ms(timeout_ms):.0f}ms",
+          flush=True)
+    return response
 
 
 # ---------------- Game state + rules simulation ----------------
@@ -379,10 +401,16 @@ class Searcher:
         return worst
 
 
+def think_budget_ms(timeout_ms):
+    """How long the search may think this move."""
+    return max(20, min(THINK_MS, timeout_ms - LATENCY_BUFFER_MS) * budget_scale)
+
+
 def choose_move(game, started=None):
     started = started or time.perf_counter()
     timeout_ms = game.get("game", {}).get("timeout", 500)
-    deadline = started + max(0.05, (timeout_ms - LATENCY_BUFFER_MS) / 1000)
+    budget_ms = think_budget_ms(timeout_ms)
+    deadline = started + budget_ms / 1000
 
     state = State.from_game(game)
     me_id = game["you"]["id"]
@@ -414,6 +442,7 @@ def choose_move(game, started=None):
 
     last_search_info.clear()
     last_search_info.update(mode=plan.mode, depth=depth_done, score=best_score,
+                            budget_ms=budget_ms,
                             nodes=searcher.nodes,
                             time_ms=(time.perf_counter() - started) * 1000)
     return best_move
