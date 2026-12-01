@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.git/
+*.md
+*.pdf
+Test snake.py
