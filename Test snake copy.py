@@ -113,7 +113,9 @@ TESTS = [
             ...f...
         """,
         "health": 10,
-        "bad": {"down", "right"},         # gap is at the top, so down is the long way
+        # The top route is 11 steps (starves at health 10). The enemy's tail
+        # retreats each turn, so the search finds a shorter way below.
+        "bad": {"right"},
     },
 ]
 
