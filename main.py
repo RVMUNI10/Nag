@@ -44,10 +44,10 @@ DIRECTIONS = {
 }
 
 # ================= STRATEGY SETTINGS (change these) =================
-ATTACK_LENGTH = 10       # length at which attack mode starts
-PRESSURE_LENGTH = 7      # length at which pressure mode starts (7-9)
+ATTACK_LENGTH = 10       # from this length food stops being the priority
+PRESSURE_LENGTH = 7      # from this length attacking is allowed (7-9: food + attack)
 ATTACK_MARGIN = 2        # only attack snakes at least this much shorter
-HUNGRY_HEALTH = 30       # below this health, food comes first
+HUNGRY_HEALTH = 45       # below this health: food first, no attacking
 
 LATENCY_BUFFER_MS = 150  # time kept back for the network
 # Max thinking time per move. Lower it on a weak host, e.g. THINK_MS=150.
@@ -56,16 +56,30 @@ EARLY_STOP = os.environ.get("EARLY_STOP", "1") == "1"
 EARLY_STOP_FACTOR = 0.6  # <1 = optimistic guess, so we rarely skip a depth
 MAX_GROWTH = 6.0
 MAX_DEPTH = 30           # hard cap on search depth
-SEARCH_RADIUS = 7        # enemies further than this are treated as still
+SEARCH_RADIUS = 7        # enemies further than this are never treated as attackers
+MAX_ADVERSARIES = int(os.environ.get("MAX_ADVERSARIES", 2))  # nearest enemies searched
+                         # as attackers; the rest get a quick predicted move
 
 # How much each thing matters in each mode
+#   hungry       health < 45           -> food first, never attack
+#   grow         length < 7            -> food first
+#   grow_attack  length 7-9            -> food still first, attack snakes 2+ shorter
+#   attack       length >= 10          -> attack snakes 2+ shorter
+#   pressure     length >= 10, nobody 2+ shorter -> squeeze, no head attacks
+#   con_edge     Constrictor, not yet at a wall -> head for the nearest wall
+#   con_trap     Constrictor, reached a wall    -> take space, trap enemies
+# hazpush: reward for an enemy standing in a hazard (pushes them into it)
 WEIGHTS = {
-    #            space terr squeeze hunt chase avoid food length health
-    "hungry":   dict(space=10, terr=2, squeeze=0, hunt=0,  chase=0, avoid=400, food=60, length=150, health=25),
-    "grow":     dict(space=10, terr=3, squeeze=1, hunt=0,  chase=0, avoid=400, food=25, length=300, health=3),
-    "pressure": dict(space=10, terr=8, squeeze=8, hunt=0,  chase=6, avoid=300, food=4,  length=60,  health=2),
-    "attack":   dict(space=10, terr=6, squeeze=6, hunt=40, chase=0, avoid=300, food=2,  length=30,  health=2),
+    #               space terr squeeze hunt chase avoid food length health edge hazpush
+    "hungry":      dict(space=10, terr=2,  squeeze=0,  hunt=0,  chase=0, avoid=400, food=60, length=150, health=25, edge=0,   hazpush=0),
+    "grow":        dict(space=10, terr=3,  squeeze=2,  hunt=0,  chase=0, avoid=400, food=25, length=300, health=3,  edge=0,   hazpush=20),
+    "grow_attack": dict(space=10, terr=4,  squeeze=3,  hunt=25, chase=0, avoid=350, food=25, length=250, health=3,  edge=0,   hazpush=25),
+    "pressure":    dict(space=10, terr=8,  squeeze=8,  hunt=0,  chase=6, avoid=300, food=4,  length=60,  health=2,  edge=0,   hazpush=30),
+    "attack":      dict(space=10, terr=6,  squeeze=6,  hunt=40, chase=0, avoid=300, food=2,  length=30,  health=2,  edge=0,   hazpush=30),
+    "con_edge":    dict(space=10, terr=6,  squeeze=4,  hunt=0,  chase=0, avoid=400, food=0,  length=0,   health=0,  edge=300, hazpush=0),
+    "con_trap":    dict(space=10, terr=12, squeeze=10, hunt=0,  chase=0, avoid=400, food=0,  length=0,   health=0,  edge=0,   hazpush=0),
 }
+HAZARD_SELF = 40         # x hazard damage: cost of our head standing in a hazard
 TRAP_BONUS = 20_000      # an enemy is sealed in a space smaller than its body
 KILL_BONUS = 100_000     # an enemy died
 SELF_TRAP_PENALTY = 50_000
@@ -164,11 +178,12 @@ def safe_fallback(game):
 # ---------------- Game state + rules simulation ----------------
 
 class Snake:
-    __slots__ = ("id", "body", "health", "alive", "first_meal")
+    __slots__ = ("id", "body", "health", "alive", "first_meal", "first_edge")
 
-    def __init__(self, id_, body, health, alive=True, first_meal=None):
+    def __init__(self, id_, body, health, alive=True, first_meal=None, first_edge=None):
         self.id, self.body, self.health, self.alive = id_, body, health, alive
         self.first_meal = first_meal      # search turn of first food eaten
+        self.first_edge = first_edge      # search turn we first reached a wall
 
     @property
     def head(self):
@@ -179,12 +194,18 @@ class Snake:
         return len(self.body)
 
     def copy(self):
-        return Snake(self.id, list(self.body), self.health, self.alive, self.first_meal)
+        return Snake(self.id, list(self.body), self.health, self.alive,
+                     self.first_meal, self.first_edge)
 
 
 class State:
-    def __init__(self, width, height, snakes, food, hazards, hazard_damage, ply=0):
+    def __init__(self, width, height, snakes, food, hazards, hazard_damage, ply=0,
+                 constrictor=False, full_search=False):
         self.width, self.height = width, height
+        # Royale/Constrictor: search EVERY nearby enemy as an attacker (tested
+        # stronger there); Standard: only the nearest MAX_ADVERSARIES.
+        self.full_search = full_search
+        self.constrictor = constrictor        # every snake grows every turn
         self.ply = ply                        # turns simulated so far
         self.snakes = snakes                  # id -> Snake
         self.food = food                      # set of (x, y)
@@ -198,18 +219,29 @@ class State:
         for s in board["snakes"]:
             body = [(p["x"], p["y"]) for p in s["body"]]
             snakes[s["id"]] = Snake(s["id"], body, s["health"])
-        settings = game.get("game", {}).get("ruleset", {}).get("settings", {})
+        ruleset = game.get("game", {}).get("ruleset", {})
+        settings = ruleset.get("settings", {})
         return cls(
             board["width"], board["height"], snakes,
             {(f["x"], f["y"]) for f in board["food"]},
             {(h["x"], h["y"]) for h in board.get("hazards", [])},
             settings.get("hazardDamagePerTurn", 14),
+            constrictor="constrictor" in ruleset.get("name", "").lower(),
+            full_search=any(k in ruleset.get("name", "").lower()
+                            for k in ("royale", "constrictor")) or bool(board.get("hazards")),
         )
 
     def copy(self):
         return State(self.width, self.height,
                      {k: s.copy() for k, s in self.snakes.items()},
-                     set(self.food), self.hazards, self.hazard_damage, self.ply)
+                     set(self.food), self.hazards, self.hazard_damage, self.ply,
+                     self.constrictor, self.full_search)
+
+    def on_edge(self, p):
+        return p[0] in (0, self.width - 1) or p[1] in (0, self.height - 1)
+
+    def edge_distance(self, p):
+        return min(p[0], p[1], self.width - 1 - p[0], self.height - 1 - p[1])
 
     def in_bounds(self, p):
         return 0 <= p[0] < self.width and 0 <= p[1] < self.height
@@ -223,7 +255,8 @@ class State:
         for s in self.alive():
             body = s.body
             just_ate = len(body) > 1 and body[-1] == body[-2]
-            blocked.update(body if just_ate else body[:-1])
+            # In Constrictor tails never move, so the whole body stays blocked
+            blocked.update(body if just_ate or self.constrictor else body[:-1])
         return blocked
 
 
@@ -240,6 +273,11 @@ def step(state, moves):
         hx, hy = s.head
         s.body.insert(0, (hx + dx, hy + dy))
         s.body.pop()
+        if new.constrictor:                  # Constrictor: grow every turn, full health
+            s.body.append(s.body[-1])
+            s.health = 101
+            if s.first_edge is None and new.on_edge(s.head):
+                s.first_edge = new.ply
         s.health -= 1
         if s.head in new.hazards and s.head not in new.food:
             s.health -= new.hazard_damage
@@ -276,9 +314,28 @@ def step(state, moves):
     return new
 
 
-def legal_moves(state, snake):
+def predict_move(state, snake, blocked=None):
+    """Cheap guess for a non-attacking enemy: the safe move with the most free
+    squares around it (hungry snakes lean toward the nearest food)."""
+    if blocked is None:
+        blocked = state.blocked_squares()
+    best, best_score = None, None
+    hungry = snake.health < 40 and state.food
+    for m in legal_moves(state, snake, blocked):
+        dx, dy = DIRECTIONS[m]
+        p = (snake.head[0] + dx, snake.head[1] + dy)
+        score = sum(1 for n in neighbours(p) if state.in_bounds(n) and n not in blocked)
+        if hungry:
+            score -= min(manhattan(p, f) for f in state.food) * 0.5
+        if best_score is None or score > best_score:
+            best, best_score = m, score
+    return best or "up"
+
+
+def legal_moves(state, snake, blocked=None):
     """Moves that don't hit a wall or a body right away (fallback: any move)."""
-    blocked = state.blocked_squares()
+    if blocked is None:
+        blocked = state.blocked_squares()
     hx, hy = snake.head
     moves = [m for m, (dx, dy) in DIRECTIONS.items()
              if state.in_bounds((hx + dx, hy + dy)) and (hx + dx, hy + dy) not in blocked]
@@ -299,23 +356,27 @@ def pick_plan(state, me_id):
     me = state.snakes[me_id]
     opps = [s for s in state.alive() if s.id != me_id]
 
-    if me.health < HUNGRY_HEALTH:
-        mode = "hungry"
-    elif me.length >= ATTACK_LENGTH:
-        mode = "attack"
-    elif me.length >= PRESSURE_LENGTH:
-        mode = "pressure"
-    else:
-        mode = "grow"
+    if state.constrictor:
+        # Phase 1: get to a wall. Phase 2 (any part of our body touched a wall,
+        # and in Constrictor the body never moves): take space and trap enemies.
+        reached_wall = any(state.on_edge(p) for p in me.body)
+        return Plan("con_trap" if reached_wall else "con_edge", set(), len(opps))
 
     targets = {o.id for o in opps if me.length >= o.length + ATTACK_MARGIN}
-    if mode == "attack" and not targets:
-        mode = "pressure"            # nobody is safe to attack -> squeeze instead
+    if me.health < HUNGRY_HEALTH:
+        mode = "hungry"                        # food first, never attack
+    elif me.length < PRESSURE_LENGTH:
+        mode = "grow"
+    elif me.length < ATTACK_LENGTH:
+        mode = "grow_attack"                   # food first, attack 2+ shorter snakes
+    else:
+        mode = "attack" if targets else "pressure"
     if mode == "pressure" and opps:
         nearest = min(opps, key=lambda o: manhattan(me.head, o.head))
         if me.length < nearest.length:
-            mode = "grow"            # shorter than the nearest enemy -> grow first
-    return Plan(mode, targets if mode == "attack" else set(), len(opps))
+            mode = "grow"                      # shorter than the nearest enemy -> grow
+    hunting = mode in ("attack", "grow_attack")
+    return Plan(mode, targets if hunting else set(), len(opps))
 
 
 # ---------------- Evaluation of a position ----------------
@@ -333,9 +394,18 @@ def evaluate(state, me_id, plan):
         score -= SELF_TRAP_PENALTY - my_space * 1000
     score += my_space * w["space"]
 
-    # Territory: squares we reach before anyone else (Voronoi)
-    territory = voronoi(state, blocked)
+    # Territory: squares we reach before anyone else (Voronoi).
+    # Hazard squares don't count, so we value SAFE ground for ourselves and
+    # squeezing enemies' safe ground pushes them toward the hazards.
+    territory = voronoi(state, blocked, state.hazards)
     score += territory.get(me_id, 0) * w["terr"]
+
+    # Constrictor phase 1: head for the nearest wall, the sooner the better
+    if w["edge"]:
+        if me.first_edge is not None:
+            score += (MAX_DEPTH + 1 - me.first_edge) * w["edge"]
+        else:
+            score -= state.edge_distance(me.head) * w["edge"]
 
     longest_opp = max((o.length for o in opps), default=0)
     nearest_dist = None
@@ -349,10 +419,14 @@ def evaluate(state, me_id, plan):
             score += TRAP_BONUS
         score -= territory.get(o.id, 0) * w["squeeze"]
 
-        if o.id in plan.targets and me.length > o.length:
+        if o.id in plan.targets and me.length >= o.length + ATTACK_MARGIN:
             score -= dist * w["hunt"]                   # attack: get to its head
         elif o.length >= me.length and dist <= 2:
             score -= (3 - dist) * w["avoid"]            # too close to a big head
+
+        # Hazards: reward enemies standing in them (more when they're weak)
+        if w["hazpush"] and o.head in state.hazards:
+            score += w["hazpush"] * state.hazard_damage * (2 if o.health < 50 else 1)
 
     # Pressure: stay close to the enemy (chasing), but not on top of it
     if w["chase"] and nearest_dist is not None:
@@ -375,8 +449,8 @@ def evaluate(state, me_id, plan):
     if me.length <= longest_opp + 1:
         score += me.length * w["length"] // 2
     score += me.health * w["health"]
-    if me.head in state.hazards:
-        score -= 500
+    if me.head in state.hazards:                        # keep ourselves safe
+        score -= HAZARD_SELF * state.hazard_damage * (2 if me.health < 50 else 1)
     return score
 
 
@@ -415,11 +489,19 @@ class Searcher:
     def min_node(self, state, my_move, depth, alpha, beta, ply):
         """Enemies reply: assume they pick what's worst for us."""
         me = state.snakes[self.me_id]
-        active = [o for o in state.alive()
-                  if o.id != self.me_id and manhattan(o.head, me.head) <= SEARCH_RADIUS]
+        enemies = sorted((o for o in state.alive() if o.id != self.me_id),
+                         key=lambda o: manhattan(o.head, me.head))
+        limit = len(enemies) if state.full_search else MAX_ADVERSARIES
+        active = [o for o in enemies[:limit]
+                  if manhattan(o.head, me.head) <= SEARCH_RADIUS]
+        # Everyone else makes one predicted move instead of every possible one:
+        # far fewer combinations, so the search sees more turns ahead.
+        blocked = state.blocked_squares()
+        predicted = {} if state.full_search else {
+            o.id: predict_move(state, o, blocked) for o in enemies if o not in active}
         options = []
         for o in active:
-            ms = legal_moves(state, o)
+            ms = legal_moves(state, o, blocked)
             # Try moves toward us first: they're the dangerous ones (faster pruning)
             ms.sort(key=lambda m: manhattan(
                 (o.head[0] + DIRECTIONS[m][0], o.head[1] + DIRECTIONS[m][1]), me.head))
@@ -430,6 +512,7 @@ class Searcher:
             if time.perf_counter() > self.deadline:
                 raise OutOfTime
             moves = {self.me_id: my_move}
+            moves.update(predicted)
             moves.update({o.id: m for o, m in zip(active, combo)})
             value = self.max_node(step(state, moves), depth - 1, alpha, beta, ply + 1)
             worst = min(worst, value)
@@ -519,6 +602,22 @@ def choose_move(game, started=None, progress=None):
 
 # ---------------- Grid helpers: flood fill, Voronoi, A* ----------------
 
+_ADJ_CACHE = {}
+
+
+def adjacency(width, height):
+    """For each square, its on-board neighbours (built once per board size)."""
+    adj = _ADJ_CACHE.get((width, height))
+    if adj is None:
+        adj = {}
+        for x in range(width):
+            for y in range(height):
+                adj[(x, y)] = tuple(n for n in ((x, y + 1), (x, y - 1), (x - 1, y), (x + 1, y))
+                                    if 0 <= n[0] < width and 0 <= n[1] < height)
+        _ADJ_CACHE[(width, height)] = adj
+    return adj
+
+
 def neighbours(p):
     x, y = p
     return ((x, y + 1), (x, y - 1), (x - 1, y), (x + 1, y))
@@ -526,38 +625,45 @@ def neighbours(p):
 
 def space_around(state, start, blocked, limit):
     """How many free squares can be reached from `start` (not counting start)."""
+    if not state.in_bounds(start):
+        return 0
+    adj = adjacency(state.width, state.height)
     seen, queue, count = {start}, deque([start]), 0
     while queue and count < limit:
-        for n in neighbours(queue.popleft()):
-            if n not in seen and state.in_bounds(n) and n not in blocked:
+        for n in adj[queue.popleft()]:
+            if n not in seen and n not in blocked:
                 seen.add(n)
                 count += 1
                 queue.append(n)
     return count
 
 
-def voronoi(state, blocked):
-    """Count, for each snake, the squares it can reach before any other snake."""
+def voronoi(state, blocked, skip=frozenset()):
+    """Count, for each snake, the squares it can reach before any other snake.
+    Squares in `skip` (hazards) are passed through but not counted."""
+    adj = adjacency(state.width, state.height)
     owner, dist, queue = {}, {}, deque()
-    for s in state.alive():
-        owner[s.head], dist[s.head] = s.id, 0
-        queue.append(s.head)
+    for sn in state.alive():
+        owner[sn.head], dist[sn.head] = sn.id, 0
+        queue.append(sn.head)
     while queue:
         c = queue.popleft()
         o = owner[c]
-        if o is None:
+        if o is None or c not in adj:
             continue                                # contested square
-        for n in neighbours(c):
-            if not state.in_bounds(n) or n in blocked:
+        dn = dist[c] + 1
+        for n in adj[c]:
+            if n in blocked:
                 continue
-            if n not in dist:
-                dist[n], owner[n] = dist[c] + 1, o
+            d = dist.get(n)
+            if d is None:
+                dist[n], owner[n] = dn, o
                 queue.append(n)
-            elif dist[n] == dist[c] + 1 and owner[n] not in (o, None):
+            elif d == dn and owner[n] is not None and owner[n] != o:
                 owner[n] = None                     # reached at the same time: nobody's
     counts = {}
     for p, o in owner.items():
-        if o is not None and dist[p] > 0:
+        if o is not None and dist[p] > 0 and p not in skip:
             counts[o] = counts.get(o, 0) + 1
     return counts
 
@@ -576,6 +682,7 @@ def a_star(start, goal, blocked, width, height):
     """
     if start == goal:
         return [start]
+    adj = adjacency(width, height)
     open_heap = [(manhattan(start, goal), 0, start)]
     came_from, best_g = {}, {start: 0}
     while open_heap:
@@ -588,9 +695,7 @@ def a_star(start, goal, blocked, width, height):
             return path[::-1]
         if g > best_g.get(current, float("inf")):
             continue
-        for n in neighbours(current):
-            if not (0 <= n[0] < width and 0 <= n[1] < height):
-                continue
+        for n in adj.get(current, ()):
             if n in blocked and n != goal:
                 continue
             if g + 1 < best_g.get(n, float("inf")):
